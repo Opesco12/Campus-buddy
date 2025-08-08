@@ -1,29 +1,36 @@
-import React, { useState } from "react";
+import { colors } from "@/constants/colors";
+import { useUserStore } from "@/stores/userStore";
+import { Stack, router } from "expo-router";
+import { ArrowLeft, Eye, EyeOff } from "lucide-react-native";
+import React, { useEffect, useState } from "react";
 import {
-  View,
-  Text,
-  StyleSheet,
-  TextInput,
-  TouchableOpacity,
+  Alert,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
-  Alert,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from "react-native";
-import { Stack, router } from "expo-router";
-import { colors } from "@/constants/colors";
-import { useUserStore } from "@/stores/userStore";
-import { Eye, EyeOff, ArrowLeft } from "lucide-react-native";
 
 export default function LoginScreen() {
-  const { login } = useUserStore();
+  const { login, isAuthenticated, user } = useUserStore();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
-  const handleLogin = () => {
+  // Redirect if already authenticated
+  useEffect(() => {
+    if (isAuthenticated() && user) {
+      router.replace("/(tabs)");
+    }
+  }, [isAuthenticated, user]);
+
+  const handleLogin = async () => {
     if (!email || !password) {
       Alert.alert("Error", "Please enter both email and password");
       return;
@@ -31,10 +38,8 @@ export default function LoginScreen() {
 
     setIsLoading(true);
 
-    // Simulate API call
-    setTimeout(() => {
-      const success = login(email, password);
-
+    try {
+      const success = await login(email, password); // Properly await the login result
       setIsLoading(false);
 
       if (success) {
@@ -45,11 +50,13 @@ export default function LoginScreen() {
           "Invalid email or password. Please try again."
         );
       }
-    }, 1000);
+    } catch (error: any) {
+      setIsLoading(false);
+      Alert.alert("Error", error.message || "An unexpected error occurred.");
+    }
   };
 
   const handleForgotPassword = () => {
-    // In a real app, this would navigate to a password reset screen
     Alert.alert(
       "Reset Password",
       "In a real app, this would send a password reset link to your email."
@@ -66,11 +73,7 @@ export default function LoginScreen() {
       behavior={Platform.OS === "ios" ? "padding" : undefined}
       keyboardVerticalOffset={Platform.OS === "ios" ? 64 : 0}
     >
-      <Stack.Screen
-        options={{
-          headerShown: false,
-        }}
-      />
+      <Stack.Screen options={{ headerShown: false }} />
 
       <ScrollView
         style={styles.scrollView}

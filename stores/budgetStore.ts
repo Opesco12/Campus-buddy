@@ -7,8 +7,10 @@ import {
   updateDoc,
   deleteDoc,
   onSnapshot,
+  getDocs,
+  writeBatch,
 } from "firebase/firestore";
-import { db, auth } from "../firebaseConfig"; // Adjust path to your firebaseConfig
+import { db, auth } from "../firebaseConfig";
 import { useExpenseStore } from "./expenseStore";
 
 type Budget = {
@@ -47,7 +49,6 @@ type BudgetState = {
 export const useBudgetStore = create<BudgetState>((set, get) => {
   let unsubscribe: () => void;
 
-  // Initialize real-time listener when user is authenticated
   const initializeStore = (userId: string) => {
     const budgetsRef = collection(doc(db, "users", userId), "budgets");
     unsubscribe = onSnapshot(
@@ -65,7 +66,6 @@ export const useBudgetStore = create<BudgetState>((set, get) => {
     );
   };
 
-  // Watch for auth state changes
   auth.onAuthStateChanged((user) => {
     if (user) {
       initializeStore(user.uid);
@@ -113,13 +113,24 @@ export const useBudgetStore = create<BudgetState>((set, get) => {
       }
 
       const now = new Date();
-      let startDate = new Date();
+      let startDate: Date;
 
       if (budget.period === "weekly") {
+        startDate = new Date(now);
         startDate.setDate(now.getDate() - now.getDay());
         startDate.setHours(0, 0, 0, 0);
       } else if (budget.period === "monthly") {
-        startDate = new Date(now?.getFullYear, now.getMonth(), 1);
+        startDate = new Date(now.getFullYear(), now.getMonth(), 1);
+      } else {
+        // Fallback for unexpected period values
+        console.error(`Invalid budget period: ${budget.period}`);
+        return { spent: 0, remaining: 0, percentage: 0 };
+      }
+
+      // Validate startDate
+      if (isNaN(startDate.getTime())) {
+        console.error(`Invalid startDate for budget ${budgetId}: ${startDate}`);
+        return { spent: 0, remaining: 0, percentage: 0 };
       }
 
       const expenses = useExpenseStore.getState().getExpensesByDateRange({
