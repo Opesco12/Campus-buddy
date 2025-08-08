@@ -1,11 +1,5 @@
 import { create } from "zustand";
-import { doc, setDoc, getDoc, updateDoc, onSnapshot } from "firebase/firestore";
-import { auth, db } from "../firebaseConfig"; // Adjust path to your firebaseConfig
-import {
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  signOut,
-} from "firebase/auth";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 
 type User = {
   name: string;
@@ -32,10 +26,10 @@ type UserState = {
     email: string,
     school: string,
     password: string
-  ) => boolean;
-  login: (email: string, password: string) => boolean;
-  logout: () => void;
-  reset: () => void;
+  ) => Promise<boolean>;
+  login: (email: string, password: string) => Promise<boolean>;
+  logout: () => Promise<void>;
+  reset: () => Promise<void>;
 };
 
 type UserWithPassword = User & { password: string };
@@ -52,66 +46,91 @@ const DEFAULT_USER: User = {
   onboarded: false,
 };
 
-export const useUserStore = create<UserState>((set, get) => {
-  let unsubscribe: () => void;
+// AsyncStorage keys
+const USER_KEY = "current_user";
+const USERS_KEY = "all_users";
 
-  const initializeStore = (userId: string) => {
-    const userRef = doc(db, "users", userId);
-    unsubscribe = onSnapshot(
-      userRef,
-      (doc) => {
-        if (doc.exists()) {
-          set({ user: doc.data() as User });
-        } else {
-          set({ user: null });
-        }
-      },
-      (error) => {
-        console.error("Error fetching user:", error);
-      }
-    );
+export const useUserStore = create<UserState>((set, get) => {
+  // Initialize store by loading current user from AsyncStorage
+  const initializeStore = async () => {
+    try {
+      const userJson = await AsyncStorage.getItem(USER_KEY);
+      const usersJson = await AsyncStorage.getItem(USERS_KEY);
+      set({
+        user: userJson ? JSON.parse(userJson) : null,
+        users: usersJson ? JSON.parse(usersJson) : [],
+      });
+    } catch (error) {
+      console.error("Error initializing store:", error);
+    }
   };
 
-  auth.onAuthStateChanged((user) => {
-    if (user) {
-      initializeStore(user.uid);
-    } else {
-      if (unsubscribe) unsubscribe();
-      set({ user: null, users: [] });
-    }
-  });
+  // Call initializeStore when store is created
+  initializeStore();
 
   return {
     user: null,
-    users: [], // No longer needed with Firebase Auth, kept for compatibility
+    users: [],
     setUser: async (user) => {
-      const authUser = auth.currentUser;
-      if (!authUser) return;
-
-      await setDoc(doc(db, "users", authUser.uid), user);
+      try {
+        await AsyncStorage.setItem(USER_KEY, JSON.stringify(user));
+        set({ user });
+      } catch (error) {
+        console.error("Error setting user:", error);
+      }
     },
     updateUser: async (updates) => {
-      const authUser = auth.currentUser;
-      if (!authUser) return;
+      try {
+        const currentUser = get().user;
+        if (!currentUser) return;
 
-      await updateDoc(doc(db, "users", authUser.uid), updates);
+        const updatedUser = { ...currentUser, ...updates };
+        await AsyncStorage.setItem(USER_KEY, JSON.stringify(updatedUser));
+        set({ user: updatedUser });
+
+        // Update users array if email exists
+        const users = get().users;
+        const updatedUsers = users.map((u) =>
+          u.email === currentUser.email ? { ...u, ...updates } : u
+        );
+        await AsyncStorage.setItem(USERS_KEY, JSON.stringify(updatedUsers));
+        set({ users: updatedUsers });
+      } catch (error) {
+        console.error("Error updating user:", error);
+      }
     },
     completeOnboarding: async () => {
-      const authUser = auth.currentUser;
-      if (!authUser) return;
+      try {
+        const currentUser = get().user;
+        if (!currentUser) return;
 
-      await updateDoc(doc(db, "users", authUser.uid), { onboarded: true });
+        const updatedUser = { ...currentUser, onboarded: true };
+        await AsyncStorage.setItem(USER_KEY, JSON.stringify(updatedUser));
+        set({ user: updatedUser });
+
+        // Update users array
+        const users = get().users;
+        const updatedUsers = users.map((u) =>
+          u.email === currentUser.email ? { ...u, onboarded: true } : u
+        );
+        await AsyncStorage.setItem(USERS_KEY, JSON.stringify(updatedUsers));
+        set({ users: updatedUsers });
+      } catch (error) {
+        console.error("Error completing onboarding:", error);
+      }
     },
     isOnboarded: () => !!get().user?.onboarded,
-    isAuthenticated: () => !!auth.currentUser,
+    isAuthenticated: () => !!get().user,
     register: async (name, email, school, password) => {
       try {
-        const userCredential = await createUserWithEmailAndPassword(
-          auth,
-          email,
-          password
-        );
-        const user = userCredential.user;
+        const usersJson = await AsyncStorage.getItem(USERS_KEY);
+        const users: UserWithPassword[] = usersJson ? JSON.parse(usersJson) : [];
+
+        // Check if email already exists
+        if (users.some((u) => u.email === email)) {
+          console.error("Email already registered");
+          return false;
+        }
 
         const newUser: User = {
           ...DEFAULT_USER,
@@ -119,8 +138,15 @@ export const useUserStore = create<UserState>((set, get) => {
           email,
           school,
         };
+        const newUserWithPassword: UserWithPassword = { ...newUser, password };
 
-        await setDoc(doc(db, "users", user.uid), newUser);
+        // Save to users array
+        const updatedUsers = [...users, newUserWithPassword];
+        await AsyncStorage.setItem(USERS_KEY, JSON.stringify(updatedUsers));
+
+        // Set as current user
+        await AsyncStorage.setItem(USER_KEY, JSON.stringify(newUser));
+        set({ user: newUser, users: updatedUsers });
         return true;
       } catch (error) {
         console.error("Registration error:", error);
@@ -129,7 +155,19 @@ export const useUserStore = create<UserState>((set, get) => {
     },
     login: async (email, password) => {
       try {
-        await signInWithEmailAndPassword(auth, email, password);
+        const usersJson = await AsyncStorage.getItem(USERS_KEY);
+        const users: UserWithPassword[] = usersJson ? JSON.parse(usersJson) : [];
+
+        const user = users.find((u) => u.email === email && u.password === password);
+        if (!user) {
+          console.error("Invalid email or password");
+          return false;
+        }
+
+        // Set current user (without password)
+        const { password: _, ...userWithoutPassword } = user;
+        await AsyncStorage.setItem(USER_KEY, JSON.stringify(userWithoutPassword));
+        set({ user: userWithoutPassword });
         return true;
       } catch (error) {
         console.error("Login error:", error);
@@ -137,13 +175,32 @@ export const useUserStore = create<UserState>((set, get) => {
       }
     },
     logout: async () => {
-      await signOut(auth);
+      try {
+        await AsyncStorage.removeItem(USER_KEY);
+        set({ user: null });
+      } catch (error) {
+        console.error("Logout error:", error);
+      }
     },
     reset: async () => {
-      const authUser = auth.currentUser;
-      if (!authUser) return;
+      try {
+        const currentUser = get().user;
+        if (!currentUser) return;
 
-      await setDoc(doc(db, "users", authUser.uid), DEFAULT_USER);
+        const resetUser = { ...DEFAULT_USER, email: currentUser.email, name: currentUser.name, school: currentUser.school };
+        await AsyncStorage.setItem(USER_KEY, JSON.stringify(resetUser));
+        set({ user: resetUser });
+
+        // Update users array
+        const users = get().users;
+        const updatedUsers = users.map((u) =>
+          u.email === currentUser.email ? { ...u, ...resetUser } : u
+        );
+        await AsyncStorage.setItem(USERS_KEY, JSON.stringify(updatedUsers));
+        set({ users: updatedUsers });
+      } catch (error) {
+        console.error("Reset error:", error);
+      }
     },
   };
 });

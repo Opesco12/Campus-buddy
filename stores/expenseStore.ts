@@ -1,16 +1,6 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
-import {
-  doc,
-  collection,
-  setDoc,
-  getDoc,
-  updateDoc,
-  deleteDoc,
-  onSnapshot,
-  writeBatch,
-  getDocs,
-} from "firebase/firestore";
-import { db, auth } from "../firebaseConfig"; // Adjust path to your firebaseConfig
+import { useUserStore } from "./userStore"; // Adjust path to your user store
 import { useWalletStore } from "./walletStore";
 
 type Expense = {
@@ -31,12 +21,12 @@ type TimeFrame = "day" | "week" | "month" | "year";
 
 type ExpenseState = {
   expenses: Expense[];
-  addExpense: (expense: Omit<Expense, "id" | "createdAt">) => string;
+  addExpense: (expense: Omit<Expense, "id" | "createdAt">) => Promise<string>;
   updateExpense: (
     id: string,
     updates: Partial<Omit<Expense, "id" | "createdAt">>
-  ) => void;
-  deleteExpense: (id: string) => void;
+  ) => Promise<void>;
+  deleteExpense: (id: string) => Promise<void>;
   getExpensesByCategory: (categoryId: string) => Expense[];
   getExpensesByDateRange: (range: DateRange) => Expense[];
   getExpensesByTimeFrame: (timeFrame: TimeFrame) => Expense[];
@@ -44,43 +34,40 @@ type ExpenseState = {
   getCategoryTotals: (
     timeFrame?: TimeFrame
   ) => { categoryId: string; total: number }[];
-  reset: () => void;
+  reset: () => Promise<void>;
 };
 
-export const useExpenseStore = create<ExpenseState>((set, get) => {
-  let unsubscribe: () => void;
+// AsyncStorage key, scoped by user email
+const getExpensesKey = (email: string) => `expenses_${email}`;
 
-  const initializeStore = (userId: string) => {
-    const expensesRef = collection(doc(db, "users", userId), "expenses");
-    unsubscribe = onSnapshot(
-      expensesRef,
-      (snapshot) => {
-        const expenses: Expense[] = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        })) as Expense[];
-        set({ expenses });
-      },
-      (error) => {
-        console.error("Error fetching expenses:", error);
+export const useExpenseStore = create<ExpenseState>((set, get) => {
+  // Initialize store by loading expenses from AsyncStorage
+  const initializeStore = async () => {
+    try {
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) {
+        set({ expenses: [] });
+        return;
       }
-    );
+
+      const expensesKey = getExpensesKey(user.email);
+      const expensesJson = await AsyncStorage.getItem(expensesKey);
+      set({
+        expenses: expensesJson ? JSON.parse(expensesJson) : [],
+      });
+    } catch (error) {
+      console.error("Error initializing expense store:", error);
+    }
   };
 
-  auth.onAuthStateChanged((user) => {
-    if (user) {
-      initializeStore(user.uid);
-    } else {
-      if (unsubscribe) unsubscribe();
-      set({ expenses: [] });
-    }
-  });
+  // Call initializeStore when store is created
+  initializeStore();
 
   return {
     expenses: [],
     addExpense: async (expense) => {
-      const user = auth.currentUser;
-      if (!user) throw new Error("User not authenticated");
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) throw new Error("User not authenticated");
 
       const id = Date.now().toString();
       const newExpense = {
@@ -89,55 +76,91 @@ export const useExpenseStore = create<ExpenseState>((set, get) => {
         createdAt: new Date().toISOString(),
       };
 
-      await setDoc(doc(db, "users", user.uid, "expenses", id), newExpense);
-
-      useWalletStore
-        .getState()
-        .adjustBalance(
-          -expense.amount,
-          `Expense: ${expense.description || "No description"}`
+      try {
+        const expensesKey = getExpensesKey(user.email);
+        const expenses = get().expenses;
+        await AsyncStorage.setItem(
+          expensesKey,
+          JSON.stringify([...expenses, newExpense])
         );
+        set({ expenses: [...expenses, newExpense] });
 
-      return id;
-    },
-    updateExpense: async (id, updates) => {
-      const user = auth.currentUser;
-      if (!user) return;
-
-      const expense = get().expenses.find((exp) => exp.id === id);
-      if (!expense) return;
-
-      const amountDifference =
-        updates.amount !== undefined ? updates.amount - expense.amount : 0;
-
-      await updateDoc(doc(db, "users", user.uid, "expenses", id), updates);
-
-      if (amountDifference !== 0) {
-        useWalletStore
+        await useWalletStore
           .getState()
           .adjustBalance(
-            -amountDifference,
-            `Updated expense: ${
-              updates.description || expense.description || "No description"
-            }`
+            -expense.amount,
+            `Expense: ${expense.description || "No description"}`
           );
+
+        return id;
+      } catch (error) {
+        console.error("Error adding expense:", error);
+        return "";
+      }
+    },
+    updateExpense: async (id, updates) => {
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
+
+      try {
+        const expensesKey = getExpensesKey(user.email);
+        const expenses = get().expenses;
+        const expense = expenses.find((exp) => exp.id === id);
+        if (!expense) return;
+
+        const amountDifference =
+          updates.amount !== undefined ? updates.amount - expense.amount : 0;
+        const updatedExpense = { ...expense, ...updates };
+        const updatedExpenses = expenses.map((exp) =>
+          exp.id === id ? updatedExpense : exp
+        );
+
+        await AsyncStorage.setItem(
+          expensesKey,
+          JSON.stringify(updatedExpenses)
+        );
+        set({ expenses: updatedExpenses });
+
+        if (amountDifference !== 0) {
+          await useWalletStore
+            .getState()
+            .adjustBalance(
+              -amountDifference,
+              `Updated expense: ${
+                updates.description || expense.description || "No description"
+              }`
+            );
+        }
+      } catch (error) {
+        console.error("Error updating expense:", error);
       }
     },
     deleteExpense: async (id) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      const expense = get().expenses.find((exp) => exp.id === id);
-      if (!expense) return;
+      try {
+        const expensesKey = getExpensesKey(user.email);
+        const expenses = get().expenses;
+        const expense = expenses.find((exp) => exp.id === id);
+        if (!expense) return;
 
-      await deleteDoc(doc(db, "users", user.uid, "expenses", id));
-
-      useWalletStore
-        .getState()
-        .adjustBalance(
-          expense.amount,
-          `Deleted expense: ${expense.description || "No description"}`
+        const updatedExpenses = expenses.filter((exp) => exp.id !== id);
+        await AsyncStorage.setItem(
+          expensesKey,
+          JSON.stringify(updatedExpenses)
         );
+        set({ expenses: updatedExpenses });
+
+        await useWalletStore
+          .getState()
+          .adjustBalance(
+            expense.amount,
+            `Deleted expense: ${expense.description || "No description"}`
+          );
+      } catch (error) {
+        console.error("Error deleting expense:", error);
+      }
     },
     getExpensesByCategory: (categoryId) => {
       return get().expenses.filter(
@@ -205,14 +228,16 @@ export const useExpenseStore = create<ExpenseState>((set, get) => {
       }));
     },
     reset: async () => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      const expensesRef = collection(doc(db, "users", user.uid), "expenses");
-      const snapshot = await getDocs(expensesRef);
-      const batch = writeBatch(db);
-      snapshot.forEach((doc) => batch.delete(doc.ref));
-      await batch.commit();
+      try {
+        const expensesKey = getExpensesKey(user.email);
+        await AsyncStorage.setItem(expensesKey, JSON.stringify([]));
+        set({ expenses: [] });
+      } catch (error) {
+        console.error("Error resetting expenses:", error);
+      }
     },
   };
 });

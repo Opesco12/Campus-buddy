@@ -1,15 +1,6 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  onSnapshot,
-  setDoc,
-  updateDoc,
-  writeBatch,
-} from "firebase/firestore";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
-import { auth, db } from "../firebaseConfig"; // Adjust path to your firebaseConfig
+import { useUserStore } from "./userStore";
 
 type WalletTransaction = {
   id: string;
@@ -36,98 +27,66 @@ type WalletState = {
     current: number;
     target: number;
   };
-  addIncome: (income: Omit<Income, "id" | "createdAt">) => string;
+  addIncome: (income: Omit<Income, "id" | "createdAt">) => Promise<string>;
   updateIncome: (
     id: string,
     updates: Partial<Omit<Income, "id" | "createdAt">>
-  ) => void;
-  deleteIncome: (id: string) => void;
+  ) => Promise<void>;
+  deleteIncome: (id: string) => Promise<void>;
   addTransaction: (
     transaction: Omit<WalletTransaction, "id" | "date">
-  ) => string;
-  updateBalance: (amount: number) => void;
-  adjustBalance: (adjustment: number, description: string) => void;
-  updateSavingsGoal: (current: number, target: number) => void;
-  contributeSavings: (amount: number) => void;
+  ) => Promise<string>;
+  updateBalance: (amount: number) => Promise<void>;
+  adjustBalance: (adjustment: number, description: string) => Promise<void>;
+  updateSavingsGoal: (current: number, target: number) => Promise<void>;
+  contributeSavings: (amount: number) => Promise<void>;
   isBrokeAlertTriggered: (threshold: number) => boolean;
-  reset: () => void;
+  reset: () => Promise<void>;
 };
 
+// AsyncStorage keys, scoped by user email
+const getWalletKey = (email: string) => `wallet_${email}`;
+const getTransactionsKey = (email: string) => `transactions_${email}`;
+const getIncomesKey = (email: string) => `incomes_${email}`;
+
 export const useWalletStore = create<WalletState>((set, get) => {
-  let unsubscribeWallet: () => void;
-  let unsubscribeTransactions: () => void;
-  let unsubscribeIncomes: () => void;
-
-  const initializeStore = (userId: string) => {
-    const walletRef = doc(db, "users", userId, "wallets", "main");
-    const transactionsRef = collection(walletRef, "transactions");
-    const incomesRef = collection(doc(db, "users", userId), "incomes");
-
-    unsubscribeWallet = onSnapshot(
-      walletRef,
-      (doc) => {
-        if (doc.exists()) {
-          const data = doc.data();
-          set({
-            balance: data.balance || 0,
-            savingsGoal: data.savingsGoal || { current: 0, target: 0 },
-          });
-        } else {
-          setDoc(walletRef, {
-            balance: 0,
-            savingsGoal: { current: 0, target: 0 },
-          });
-        }
-      },
-      (error) => {
-        console.error("Error fetching wallet:", error);
+  // Initialize store by loading data from AsyncStorage
+  const initializeStore = async () => {
+    try {
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) {
+        set({
+          balance: 0,
+          transactions: [],
+          incomes: [],
+          savingsGoal: { current: 0, target: 0 },
+        });
+        return;
       }
-    );
 
-    unsubscribeTransactions = onSnapshot(
-      transactionsRef,
-      (snapshot) => {
-        const transactions: WalletTransaction[] = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        })) as WalletTransaction[];
-        set({ transactions });
-      },
-      (error) => {
-        console.error("Error fetching transactions:", error);
-      }
-    );
+      const walletKey = getWalletKey(user.email);
+      const transactionsKey = getTransactionsKey(user.email);
+      const incomesKey = getIncomesKey(user.email);
 
-    unsubscribeIncomes = onSnapshot(
-      incomesRef,
-      (snapshot) => {
-        const incomes: Income[] = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        })) as Income[];
-        set({ incomes });
-      },
-      (error) => {
-        console.error("Error fetching incomes:", error);
-      }
-    );
+      const walletJson = await AsyncStorage.getItem(walletKey);
+      const transactionsJson = await AsyncStorage.getItem(transactionsKey);
+      const incomesJson = await AsyncStorage.getItem(incomesKey);
+
+      set({
+        balance: walletJson ? JSON.parse(walletJson).balance || 0 : 0,
+        savingsGoal: walletJson
+          ? JSON.parse(walletJson).savingsGoal || { current: 0, target: 0 }
+          : { current: 0, target: 0 },
+        transactions: transactionsJson ? JSON.parse(transactionsJson) : [],
+        incomes: incomesJson ? JSON.parse(incomesJson) : [],
+      });
+    } catch (error) {
+      console.error("Error initializing wallet store:", error);
+    }
   };
 
-  auth.onAuthStateChanged((user) => {
-    if (user) {
-      initializeStore(user.uid);
-    } else {
-      if (unsubscribeWallet) unsubscribeWallet();
-      if (unsubscribeTransactions) unsubscribeTransactions();
-      if (unsubscribeIncomes) unsubscribeIncomes();
-      set({
-        balance: 0,
-        transactions: [],
-        incomes: [],
-        savingsGoal: { current: 0, target: 0 },
-      });
-    }
-  });
+  // Call initializeStore when store is created
+  initializeStore();
 
   return {
     balance: 0,
@@ -135,8 +94,8 @@ export const useWalletStore = create<WalletState>((set, get) => {
     incomes: [],
     savingsGoal: { current: 0, target: 0 },
     addIncome: async (income) => {
-      const user = auth.currentUser;
-      if (!user) throw new Error("User not authenticated");
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) throw new Error("User not authenticated");
 
       const id = Date.now().toString();
       const newIncome = {
@@ -145,88 +104,135 @@ export const useWalletStore = create<WalletState>((set, get) => {
         createdAt: new Date().toISOString(),
       };
 
-      await setDoc(doc(db, "users", user.uid, "incomes", id), newIncome);
-      await updateDoc(doc(db, "users", user.uid, "wallets", "main"), {
-        balance: get().balance + income.amount,
-      });
+      try {
+        const incomesKey = getIncomesKey(user.email);
+        const walletKey = getWalletKey(user.email);
+        const incomes = get().incomes;
+        const wallet = {
+          balance: get().balance + income.amount,
+          savingsGoal: get().savingsGoal,
+        };
 
-      get().addTransaction({
-        type: "income",
-        amount: income.amount,
-        description: income.description || income.source,
-        relatedId: id,
-      });
+        await AsyncStorage.setItem(
+          incomesKey,
+          JSON.stringify([...incomes, newIncome])
+        );
+        await AsyncStorage.setItem(walletKey, JSON.stringify(wallet));
+        set({
+          incomes: [...incomes, newIncome],
+          balance: wallet.balance,
+        });
 
-      return id;
+        const transactionId = await get().addTransaction({
+          type: "income",
+          amount: income.amount,
+          description: income.description || income.source,
+          relatedId: id,
+        });
+
+        return id;
+      } catch (error) {
+        console.error("Error adding income:", error);
+        return "";
+      }
     },
     updateIncome: async (id, updates) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      const income = get().incomes.find((inc) => inc.id === id);
-      if (!income) return;
+      try {
+        const incomesKey = getIncomesKey(user.email);
+        const walletKey = getWalletKey(user.email);
+        const incomes = get().incomes;
+        const income = incomes.find((inc) => inc.id === id);
+        if (!income) return;
 
-      const amountDifference =
-        updates.amount !== undefined ? updates.amount - income.amount : 0;
-
-      await updateDoc(doc(db, "users", user.uid, "incomes", id), updates);
-      if (amountDifference !== 0) {
-        await updateDoc(doc(db, "users", user.uid, "wallets", "main"), {
+        const amountDifference =
+          updates.amount !== undefined ? updates.amount - income.amount : 0;
+        const updatedIncome = { ...income, ...updates };
+        const updatedIncomes = incomes.map((inc) =>
+          inc.id === id ? updatedIncome : inc
+        );
+        const wallet = {
           balance: get().balance + amountDifference,
+          savingsGoal: get().savingsGoal,
+        };
+
+        await AsyncStorage.setItem(incomesKey, JSON.stringify(updatedIncomes));
+        await AsyncStorage.setItem(walletKey, JSON.stringify(wallet));
+        set({
+          incomes: updatedIncomes,
+          balance: wallet.balance,
         });
 
         const relatedTransaction = get().transactions.find(
           (t) => t.type === "income" && t.relatedId === id
         );
-
-        if (relatedTransaction) {
-          await updateDoc(
-            doc(
-              db,
-              "users",
-              user.uid,
-              "wallets",
-              "main",
-              "transactions",
-              relatedTransaction.id
-            ),
-            { amount: updates.amount || income.amount }
+        if (relatedTransaction && updates.amount !== undefined) {
+          const transactionsKey = getTransactionsKey(user.email);
+          const transactions = get().transactions;
+          const updatedTransactions = transactions.map((t) =>
+            t.id === relatedTransaction.id
+              ? { ...t, amount: updates.amount || income.amount }
+              : t
           );
+          await AsyncStorage.setItem(
+            transactionsKey,
+            JSON.stringify(updatedTransactions)
+          );
+          set({ transactions: updatedTransactions });
         }
+      } catch (error) {
+        console.error("Error updating income:", error);
       }
     },
     deleteIncome: async (id) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      const income = get().incomes.find((inc) => inc.id === id);
-      if (!income) return;
+      try {
+        const incomesKey = getIncomesKey(user.email);
+        const walletKey = getWalletKey(user.email);
+        const transactionsKey = getTransactionsKey(user.email);
+        const incomes = get().incomes;
+        const income = incomes.find((inc) => inc.id === id);
+        if (!income) return;
 
-      await deleteDoc(doc(db, "users", user.uid, "incomes", id));
-      await updateDoc(doc(db, "users", user.uid, "wallets", "main"), {
-        balance: get().balance - income.amount,
-      });
+        const updatedIncomes = incomes.filter((inc) => inc.id !== id);
+        const wallet = {
+          balance: get().balance - income.amount,
+          savingsGoal: get().savingsGoal,
+        };
 
-      const relatedTransaction = get().transactions.find(
-        (t) => t.type === "income" && t.relatedId === id
-      );
-      if (relatedTransaction) {
-        await deleteDoc(
-          doc(
-            db,
-            "users",
-            user.uid,
-            "wallets",
-            "main",
-            "transactions",
-            relatedTransaction.id
-          )
+        await AsyncStorage.setItem(incomesKey, JSON.stringify(updatedIncomes));
+        await AsyncStorage.setItem(walletKey, JSON.stringify(wallet));
+
+        const relatedTransaction = get().transactions.find(
+          (t) => t.type === "income" && t.relatedId === id
         );
+        let updatedTransactions = get().transactions;
+        if (relatedTransaction) {
+          updatedTransactions = updatedTransactions.filter(
+            (t) => t.id !== relatedTransaction.id
+          );
+          await AsyncStorage.setItem(
+            transactionsKey,
+            JSON.stringify(updatedTransactions)
+          );
+        }
+
+        set({
+          incomes: updatedIncomes,
+          balance: wallet.balance,
+          transactions: updatedTransactions,
+        });
+      } catch (error) {
+        console.error("Error deleting income:", error);
       }
     },
     addTransaction: async (transaction) => {
-      const user = auth.currentUser;
-      if (!user) throw new Error("User not authenticated");
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) throw new Error("User not authenticated");
 
       const id = Date.now().toString();
       const newTransaction = {
@@ -235,86 +241,132 @@ export const useWalletStore = create<WalletState>((set, get) => {
         date: new Date().toISOString(),
       };
 
-      await setDoc(
-        doc(db, "users", user.uid, "wallets", "main", "transactions", id),
-        newTransaction
-      );
-
-      return id;
+      try {
+        const transactionsKey = getTransactionsKey(user.email);
+        const transactions = get().transactions;
+        await AsyncStorage.setItem(
+          transactionsKey,
+          JSON.stringify([...transactions, newTransaction])
+        );
+        set({ transactions: [...transactions, newTransaction] });
+        return id;
+      } catch (error) {
+        console.error("Error adding transaction:", error);
+        return "";
+      }
     },
     updateBalance: async (amount) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      await updateDoc(doc(db, "users", user.uid, "wallets", "main"), {
-        balance: amount,
-      });
+      try {
+        const walletKey = getWalletKey(user.email);
+        const wallet = {
+          balance: amount,
+          savingsGoal: get().savingsGoal,
+        };
+        await AsyncStorage.setItem(walletKey, JSON.stringify(wallet));
+        set({ balance: amount });
+      } catch (error) {
+        console.error("Error updating balance:", error);
+      }
     },
     adjustBalance: async (adjustment, description) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      await updateDoc(doc(db, "users", user.uid, "wallets", "main"), {
-        balance: get().balance + adjustment,
-      });
+      try {
+        const walletKey = getWalletKey(user.email);
+        const wallet = {
+          balance: get().balance + adjustment,
+          savingsGoal: get().savingsGoal,
+        };
+        await AsyncStorage.setItem(walletKey, JSON.stringify(wallet));
+        set({ balance: wallet.balance });
 
-      get().addTransaction({
-        type: "adjustment",
-        amount: adjustment,
-        description: description || "Manual adjustment",
-      });
+        await get().addTransaction({
+          type: "adjustment",
+          amount: adjustment,
+          description: description || "Manual adjustment",
+        });
+      } catch (error) {
+        console.error("Error adjusting balance:", error);
+      }
     },
     updateSavingsGoal: async (current, target) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      await updateDoc(doc(db, "users", user.uid, "wallets", "main"), {
-        savingsGoal: { current, target },
-      });
+      try {
+        const walletKey = getWalletKey(user.email);
+        const wallet = {
+          balance: get().balance,
+          savingsGoal: { current, target },
+        };
+        await AsyncStorage.setItem(walletKey, JSON.stringify(wallet));
+        set({ savingsGoal: { current, target } });
+      } catch (error) {
+        console.error("Error updating savings goal:", error);
+      }
     },
     contributeSavings: async (amount) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
       if (amount > get().balance) return;
 
-      await updateDoc(doc(db, "users", user.uid, "wallets", "main"), {
-        balance: get().balance - amount,
-        "savingsGoal.current": get().savingsGoal.current + amount,
-      });
+      try {
+        const walletKey = getWalletKey(user.email);
+        const wallet = {
+          balance: get().balance - amount,
+          savingsGoal: {
+            current: get().savingsGoal.current + amount,
+            target: get().savingsGoal.target,
+          },
+        };
+        await AsyncStorage.setItem(walletKey, JSON.stringify(wallet));
+        set({
+          balance: wallet.balance,
+          savingsGoal: wallet.savingsGoal,
+        });
 
-      get().addTransaction({
-        type: "adjustment",
-        amount: -amount,
-        description: "Contribution to savings goal",
-      });
+        await get().addTransaction({
+          type: "adjustment",
+          amount: -amount,
+          description: "Contribution to savings goal",
+        });
+      } catch (error) {
+        console.error("Error contributing to savings:", error);
+      }
     },
     isBrokeAlertTriggered: (threshold) => {
       return get().balance <= threshold;
     },
     reset: async () => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      const transactionsRef = collection(
-        doc(db, "users", user.uid, "wallets", "main"),
-        "transactions"
-      );
-      const incomesRef = collection(doc(db, "users", user.uid), "incomes");
-      const batch = writeBatch(db);
+      try {
+        const walletKey = getWalletKey(user.email);
+        const transactionsKey = getTransactionsKey(user.email);
+        const incomesKey = getIncomesKey(user.email);
+        const wallet = {
+          balance: 0,
+          savingsGoal: { current: 0, target: 0 },
+        };
 
-      const transactionsSnapshot = await getDocs(transactionsRef);
-      transactionsSnapshot.forEach((doc) => batch.delete(doc.ref));
-
-      const incomesSnapshot = await getDocs(incomesRef);
-      incomesSnapshot.forEach((doc) => batch.delete(doc.ref));
-
-      batch.set(doc(db, "users", user.uid, "wallets", "main"), {
-        balance: 0,
-        savingsGoal: { current: 0, target: 0 },
-      });
-
-      await batch.commit();
+        await AsyncStorage.setItem(walletKey, JSON.stringify(wallet));
+        await AsyncStorage.setItem(transactionsKey, JSON.stringify([]));
+        await AsyncStorage.setItem(incomesKey, JSON.stringify([]));
+        set({
+          balance: 0,
+          transactions: [],
+          incomes: [],
+          savingsGoal: { current: 0, target: 0 },
+        });
+      } catch (error) {
+        console.error("Error resetting wallet:", error);
+      }
     },
   };
 });

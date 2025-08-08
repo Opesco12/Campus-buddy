@@ -1,17 +1,7 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
-import {
-  doc,
-  collection,
-  setDoc,
-  getDoc,
-  updateDoc,
-  deleteDoc,
-  onSnapshot,
-  getDocs,
-  writeBatch,
-} from "firebase/firestore";
-import { db, auth } from "../firebaseConfig";
 import { useExpenseStore } from "./expenseStore";
+import { useUserStore } from "./userStore";
 
 type Budget = {
   id: string;
@@ -23,12 +13,12 @@ type Budget = {
 
 type BudgetState = {
   budgets: Budget[];
-  addBudget: (budget: Omit<Budget, "id" | "createdAt">) => string;
+  addBudget: (budget: Omit<Budget, "id" | "createdAt">) => Promise<string>;
   updateBudget: (
     id: string,
     updates: Partial<Omit<Budget, "id" | "createdAt">>
-  ) => void;
-  deleteBudget: (id: string) => void;
+  ) => Promise<void>;
+  deleteBudget: (id: string) => Promise<void>;
   getBudgetByCategory: (categoryId: string) => Budget | undefined;
   getBudgetProgress: (budgetId: string) => {
     spent: number;
@@ -43,43 +33,40 @@ type BudgetState = {
     remaining: number;
     percentage: number;
   }[];
-  reset: () => void;
+  reset: () => Promise<void>;
 };
 
-export const useBudgetStore = create<BudgetState>((set, get) => {
-  let unsubscribe: () => void;
+// AsyncStorage key, scoped by user email
+const getBudgetsKey = (email: string) => `budgets_${email}`;
 
-  const initializeStore = (userId: string) => {
-    const budgetsRef = collection(doc(db, "users", userId), "budgets");
-    unsubscribe = onSnapshot(
-      budgetsRef,
-      (snapshot) => {
-        const budgets: Budget[] = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        })) as Budget[];
-        set({ budgets });
-      },
-      (error) => {
-        console.error("Error fetching budgets:", error);
+export const useBudgetStore = create<BudgetState>((set, get) => {
+  // Initialize store by loading budgets from AsyncStorage
+  const initializeStore = async () => {
+    try {
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) {
+        set({ budgets: [] });
+        return;
       }
-    );
+
+      const budgetsKey = getBudgetsKey(user.email);
+      const budgetsJson = await AsyncStorage.getItem(budgetsKey);
+      set({
+        budgets: budgetsJson ? JSON.parse(budgetsJson) : [],
+      });
+    } catch (error) {
+      console.error("Error initializing budget store:", error);
+    }
   };
 
-  auth.onAuthStateChanged((user) => {
-    if (user) {
-      initializeStore(user.uid);
-    } else {
-      if (unsubscribe) unsubscribe();
-      set({ budgets: [] });
-    }
-  });
+  // Call initializeStore when store is created
+  initializeStore();
 
   return {
     budgets: [],
     addBudget: async (budget) => {
-      const user = auth.currentUser;
-      if (!user) throw new Error("User not authenticated");
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) throw new Error("User not authenticated");
 
       const id = Date.now().toString();
       const newBudget = {
@@ -88,20 +75,55 @@ export const useBudgetStore = create<BudgetState>((set, get) => {
         createdAt: new Date().toISOString(),
       };
 
-      await setDoc(doc(db, "users", user.uid, "budgets", id), newBudget);
-      return id;
+      try {
+        const budgetsKey = getBudgetsKey(user.email);
+        const budgets = get().budgets;
+        await AsyncStorage.setItem(
+          budgetsKey,
+          JSON.stringify([...budgets, newBudget])
+        );
+        set({ budgets: [...budgets, newBudget] });
+        return id;
+      } catch (error) {
+        console.error("Error adding budget:", error);
+        return "";
+      }
     },
     updateBudget: async (id, updates) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      await updateDoc(doc(db, "users", user.uid, "budgets", id), updates);
+      try {
+        const budgetsKey = getBudgetsKey(user.email);
+        const budgets = get().budgets;
+        const budget = budgets.find((b) => b.id === id);
+        if (!budget) return;
+
+        const updatedBudget = { ...budget, ...updates };
+        const updatedBudgets = budgets.map((b) =>
+          b.id === id ? updatedBudget : b
+        );
+
+        await AsyncStorage.setItem(budgetsKey, JSON.stringify(updatedBudgets));
+        set({ budgets: updatedBudgets });
+      } catch (error) {
+        console.error("Error updating budget:", error);
+      }
     },
     deleteBudget: async (id) => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      await deleteDoc(doc(db, "users", user.uid, "budgets", id));
+      try {
+        const budgetsKey = getBudgetsKey(user.email);
+        const budgets = get().budgets;
+        const updatedBudgets = budgets.filter((b) => b.id !== id);
+
+        await AsyncStorage.setItem(budgetsKey, JSON.stringify(updatedBudgets));
+        set({ budgets: updatedBudgets });
+      } catch (error) {
+        console.error("Error deleting budget:", error);
+      }
     },
     getBudgetByCategory: (categoryId) => {
       return get().budgets.find((budget) => budget.categoryId === categoryId);
@@ -163,14 +185,16 @@ export const useBudgetStore = create<BudgetState>((set, get) => {
       });
     },
     reset: async () => {
-      const user = auth.currentUser;
-      if (!user) return;
+      const user = useUserStore.getState().user;
+      if (!user || !user.email) return;
 
-      const budgetsRef = collection(doc(db, "users", user.uid), "budgets");
-      const snapshot = await getDocs(budgetsRef);
-      const batch = writeBatch(db);
-      snapshot.forEach((doc) => batch.delete(doc.ref));
-      await batch.commit();
+      try {
+        const budgetsKey = getBudgetsKey(user.email);
+        await AsyncStorage.setItem(budgetsKey, JSON.stringify([]));
+        set({ budgets: [] });
+      } catch (error) {
+        console.error("Error resetting budgets:", error);
+      }
     },
   };
 });
